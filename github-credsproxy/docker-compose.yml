@@ -1,0 +1,32 @@
+# github-credsproxy: sits outside the agent VM, holds the GitHub personal
+# access token, and carries the VM's git fetch/push traffic to GitHub with the
+# token attached.
+#
+#   cp .env.example .env       # then set GITHUB_PAT and GITHUB_ALLOWED_REPOS
+#   docker compose up -d --build
+#   curl http://127.0.0.1:8081/health
+#
+# A second compose project, alongside ollamac-credsproxy: published on a
+# different host port (default 8081) on the same PASSTHROUGH_BIND. The VM's
+# git remotes then point at http://<bind-ip>:8081/<owner>/<repo>.git; see
+# README.md.
+
+services:
+  github-credsproxy:
+    build: .
+    image: github-credsproxy:latest
+    container_name: github-credsproxy
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # The port the proxy listens on inside the container (the host side is
+      # remapped by the ports entry below).
+      PROXY_PORT: "8080"
+    ports:
+      # Default: published on the host's loopback only. A NAT-ed VM reaches it
+      # through the host-side address (libvirt/virt-manager: 192.168.122.1,
+      # VirtualBox user-mode: 10.0.2.2) — set PASSTHROUGH_BIND to that address
+      # in .env. The proxy is then reachable by the VM(s) on that network only.
+      # Do NOT use 0.0.0.0 unless you also set PROXY_CLIENT_TOKEN.
+      - "${PASSTHROUGH_BIND:-127.0.0.1}:${PASSTHROUGH_PORT:-8081}:8080"

@@ -1,0 +1,5 @@
+# The token lives here; never commit it.
+.env
+
+__pycache__/
+*.pyc

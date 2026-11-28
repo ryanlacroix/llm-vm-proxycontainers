@@ -1,0 +1,8 @@
+# The image needs only proxy.py.
+.env
+.gitignore
+.dockerignore
+README.md
+test_proxy.py
+__pycache__/
+*.pyc

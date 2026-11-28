@@ -1,0 +1,28 @@
+# ollamac-credsproxy: sits outside the agent VM, holds the Ollama API key, and
+# forwards the harness's requests to Ollama Cloud with the key attached.
+#
+#   cp .env.example .env       # then set OLLAMA_API_KEY
+#   docker compose up -d --build
+#   curl http://127.0.0.1:8080/health
+#
+# The VM's codeloom config/ollama_config.json then points base_url at this
+# port; see README.md.
+
+services:
+  ollamac-credsproxy:
+    build: .
+    image: ollamac-credsproxy:latest
+    container_name: ollamac-credsproxy
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # The port the proxy listens on inside the container (the host side is
+      # remapped by the ports entry below).
+      PROXY_PORT: "8080"
+    ports:
+      # Default: published on the host's loopback only. A NAT-ed VM can reach
+      # it through the host-side address (e.g. VirtualBox's 10.0.2.2); if the
+      # VM reaches the host over a LAN IP instead, set PASSTHROUGH_BIND=0.0.0.0
+      # in .env and strongly consider PROXY_CLIENT_TOKEN as well.
+      - "${PASSTHROUGH_BIND:-127.0.0.1}:${PASSTHROUGH_PORT:-8080}:8080"

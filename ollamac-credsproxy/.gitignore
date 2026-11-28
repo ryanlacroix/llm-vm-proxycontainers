@@ -1,0 +1,4 @@
+# The only secret in this directory: never commit it.
+.env
+__pycache__/
+*.pyc
