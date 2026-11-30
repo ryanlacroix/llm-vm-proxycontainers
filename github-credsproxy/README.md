@@ -48,6 +48,7 @@ Settings live in `.env`. `GITHUB_PAT` and `GITHUB_ALLOWED_REPOS` are required:
 | `GITHUB_PAT`            | (required)           | attached as the password of a Basic auth on every forwarded request |
 | `GITHUB_USERNAME`       | `x-access-token`     | the Basic username; GitHub's git endpoint ignores it             |
 | `GITHUB_ALLOWED_REPOS`  | (required)           | comma-separated `owner/repo` entries; anything else gets 403     |
+| `GITHUB_PROTECTED_REFS` | unset                | fnmatch patterns of git refs pushes may not touch (e.g. `main`); matching pushes get a local 403 before the upstream |
 | `PROXY_CLIENT_TOKEN`    | unset                | when set, callers must send it (Bearer, or Basic via URL)        |
 | `PROXY_UPSTREAM_TIMEOUT`| `600`                | upstream socket timeout in seconds                               |
 | `MAX_BODY_BYTES`        | `1073741824`         | request-body cap (packfiles can be big); above it, 413           |
@@ -85,6 +86,16 @@ Settings live in `.env`. `GITHUB_PAT` and `GITHUB_ALLOWED_REPOS` are required:
   what the VM can ask for; the token constrains what is possible even if the
   proxy were misconfigured. Revoking either, in the container or on GitHub,
   cuts the VM off immediately.
+- **Protected push refs** (defense in depth): with `GITHUB_PROTECTED_REFS`
+  set, the command list at the head of every push body is parsed before the
+  upstream is contacted, and pushes that create, update or delete a matching
+  ref (e.g. `refs/heads/main`) are refused with a local 403 — main can never
+  be rewritten by the VM even though the attached token could in principle
+  write it. A push body whose command list cannot be parsed is refused
+  outright (fail closed). This is the plan-independent, layer-you-own
+  companion to a GitHub branch ruleset; keep the ruleset
+  (repo Settings → Rules) as the authoritative version where the plan
+  supports it — the two stack, and neither hides the other's holes.
 - **Bind address**: the compose default publishes on `127.0.0.1` only. For a
   NAT-ed VM, set `PASSTHROUGH_BIND=192.168.122.1` (libvirt/virt-manager) or
   `10.0.2.2` (VirtualBox/QEMU user-mode). The libvirt address exists only on
@@ -140,6 +151,7 @@ dropped; only the four smart-HTTP shapes pass, with the repo allowlist
 client-token gate accepts Bearer and Basic and challenges with 401;
 GET /info/refs needs exactly one valid `service`; chunked and
 Content-Length bodies pass through with the byte cap enforced (413), spooled
-past 8 MB; upstream 3xx becomes a local 502; the NDJSON/packfile stream is
-relayed chunk by chunk (not buffered); error statuses and bodies pass
-through verbatim; `/health`; config validation.
+past 8 MB; protected push refs are refused before the upstream with
+unparseable push bodies fail-closed; upstream 3xx becomes a local 502; the
+NDJSON/packfile stream is relayed chunk by chunk (not buffered); error
+statuses and bodies pass through verbatim; `/health`; config validation.

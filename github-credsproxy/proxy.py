@@ -24,6 +24,14 @@ Environment (GITHUB_PAT and GITHUB_ALLOWED_REPOS are required):
                          Only paths naming one of these repos are forwarded, so
                          a compromised VM can spend the token on these repos
                          only, and only on git's fetch/push endpoints.
+  GITHUB_PROTECTED_REFS  optional fnmatch patterns of git refs that push
+                         commands may not touch, e.g. "main,refs/heads/release/*"
+                         ("main" means refs/heads/main). The command list at the
+                         head of every git-receive-pack body is parsed before the
+                         upstream is contacted; pushes creating, updating or
+                         deleting a matching ref are refused with a local 403,
+                         and a body that cannot be parsed is refused outright
+                         (fail closed). Unset: every push is forwarded unchanged.
   UPSTREAM_URL           where requests are forwarded, default
                          https://github.com (overridable mainly for tests).
   PROXY_PORT             the listen port, default 8080.
@@ -54,6 +62,7 @@ container healthcheck needs no token.
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hmac
 import http.client
 import json
@@ -76,6 +85,7 @@ DEFAULT_TIMEOUT = "600"
 DEFAULT_GITHUB_USERNAME = "x-access-token"
 DEFAULT_MAX_BODY_BYTES = 1024 * 1024 * 1024  # 1 GiB of packfile is plenty
 MAX_SPOOL_MEMORY = 8 * 1024 * 1024           # bodies larger than this hit disk
+MAX_PUSH_COMMAND_SCAN = 256 * 1024           # receive-pack command list lives at the body's head
 STREAM_CHUNK = 16 * 1024
 
 # The four shapes of git's smart-HTTP protocol, and the method each takes.
@@ -148,6 +158,52 @@ def parse_git_path(path: str) -> tuple[str, str, str] | None:
     return owner, repo, endpoint
 
 
+def _parse_push_commands(head: bytes) -> list[tuple[str, str, str]] | None:
+    """Parse the command list at the head of a git-receive-pack request body.
+
+    The client sends pkt-lines "<old-sha> <new-sha> <refname>" — the first one
+    with client capabilities appended after a NUL — and flush-terminates the
+    list; pushes from shallow clones lead with "shallow <sha>" pkt-lines
+    before it. Returns (old, new, refname) tuples in order, [] for a push
+    that carries no command, or None when the head does not parse (truncated,
+    non-hex length, unexpected packet, or a push certificate): the caller
+    refuses such bodies outright.
+    """
+    commands: list[tuple[str, str, str]] = []
+    pos = 0
+    while pos + 4 <= len(head):
+        try:
+            pkt_len = int(head[pos:pos + 4], 16)
+        except ValueError:
+            return None
+        if pkt_len == 0:  # flush pkt: the command list is complete
+            return commands
+        if pkt_len < 4 or pos + pkt_len > len(head):
+            return None
+        payload = head[pos + 4:pos + pkt_len]
+        pos += pkt_len
+        if payload.startswith(b"push-cert\x00"):
+            return None  # signed pushes: refuse rather than inspect half blind
+        text = payload.split(b"\x00", 1)[0].rstrip(b"\r\n").decode("utf-8", "surrogateescape")
+        if text.startswith("shallow "):
+            continue  # shallow advertisement, not a command
+        parts = text.split(" ")
+        if len(parts) != 3:
+            return None
+        old, new, refname = parts
+        if len(old) != 40 or len(new) != 40:
+            return None
+        try:
+            int(old, 16)
+            int(new, 16)
+        except ValueError:
+            return None
+        if not refname.startswith("refs/"):
+            return None
+        commands.append((old, new, refname))
+    return None  # the scan window ran out without a flush pkt
+
+
 @dataclass
 class Config:
     github_pat: str
@@ -157,6 +213,7 @@ class Config:
     upstream_port: int
     upstream_prefix: str  # the path part of the upstream URL ('' at the root)
     allowed_repos: frozenset  # lowercased "owner/repo", ".git" already stripped
+    protected_refs: tuple[str, ...]  # fnmatch patterns of push refs refused locally; () = every push forwarded
     client_token: str | None  # None: open mode, any reachable caller may use the token
     listen_port: int
     upstream_timeout: int
@@ -241,6 +298,25 @@ def load_config(environ: dict | None = None) -> Config:
     if not allowed_repos:
         raise ConfigError("GITHUB_ALLOWED_REPOS is empty: the proxy would forward nothing")
 
+    protected_refs: tuple[str, ...] = ()
+    raw_protected = setting("GITHUB_PROTECTED_REFS", None)
+    if raw_protected:
+        patterns = []
+        for entry in raw_protected.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            # "main" and "heads/dev" are shorthands for their refs/ form;
+            # git refnames are case-sensitive, so case is preserved
+            if entry.startswith("refs/"):
+                pass
+            elif entry.startswith("heads/"):
+                entry = "refs/" + entry
+            else:
+                entry = "refs/heads/" + entry
+            patterns.append(entry)
+        protected_refs = tuple(patterns)
+
     return Config(
         github_pat=github_pat,
         github_username=github_username,
@@ -249,6 +325,7 @@ def load_config(environ: dict | None = None) -> Config:
         upstream_port=port,
         upstream_prefix=prefix,
         allowed_repos=frozenset(allowed_repos),
+        protected_refs=protected_refs,
         client_token=setting("PROXY_CLIENT_TOKEN", None),
         listen_port=listen_port,
         upstream_timeout=timeout,
@@ -341,6 +418,8 @@ class PassthroughHandler(BaseHTTPRequestHandler):
                 return
 
             body = self._read_body()
+            if endpoint == "git-receive-pack" and self.config.protected_refs:
+                self._enforce_protected_refs(body, self.config.protected_refs)
             config = self.config
             canonical = f"/{owner}/{repo}.git/{endpoint}"
             if endpoint == "info/refs":
@@ -482,6 +561,38 @@ class PassthroughHandler(BaseHTTPRequestHandler):
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
+
+    def _enforce_protected_refs(
+        self, spool: tempfile.SpooledTemporaryFile, protected: tuple[str, ...]
+    ) -> None:
+        """Refuse a push whose command list touches a protected ref.
+
+        The body is already fully spooled and the client token checked, so
+        nothing has gone upstream: the pkt-line command list at the head of
+        the git-receive-pack body can be inspected, and a push that creates,
+        updates or deletes a matching ref is answered with a local 403 before
+        any of it reaches GitHub. Bodies whose command list cannot be parsed
+        are refused outright — the proxy never forwards a push it could not
+        inspect.
+        """
+        commands = _parse_push_commands(spool.read(MAX_PUSH_COMMAND_SCAN))
+        spool.seek(0)
+        if commands is None:
+            raise _RequestError(
+                403,
+                "credsproxy: could not parse the push's command list, so"
+                f" protected refs ({', '.join(protected)}) are enforced"
+                " all-or-nothing: push refused",
+            )
+        for _, _, refname in commands:
+            for pattern in protected:
+                if fnmatch.fnmatchcase(refname, pattern):
+                    raise _RequestError(
+                        403,
+                        "credsproxy: push to protected ref "
+                        f"{refname} (pattern {pattern}) is refused;"
+                        " push to a non-protected branch instead",
+                    )
 
     def _upstream_connection(self) -> http.client.HTTPConnection:
         config = self.config
@@ -629,9 +740,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, _stop)
     mode = "client-token" if config.client_token else "open"
     repos = ", ".join(sorted(config.allowed_repos))
+    refs = ", ".join(config.protected_refs) if config.protected_refs else "(none)"
     sys.stderr.write(
         f"github-credsproxy listening on 0.0.0.0:{config.listen_port} (mode {mode}),"
-        f" forwarding to {config.upstream_display}, repos: {repos}\n"
+        f" forwarding to {config.upstream_display}, repos: {repos},"
+        f" protected push refs: {refs}\n"
     )
     try:
         server.serve_forever()

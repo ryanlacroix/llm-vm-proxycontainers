@@ -138,6 +138,26 @@ def basic(user: str, password: str) -> str:
     return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
 
 
+def pkt_line(payload: bytes) -> bytes:
+    """One git pkt-line: 4 hex length bytes (counting themselves) + payload."""
+    return f"{len(payload) + 4:04x}".encode("ascii") + payload
+
+
+def push_body(*commands: bytes, flush: bool = True) -> bytes:
+    """A receive-pack request body the way git builds it: "<old> <new> <ref>"
+    pkt-lines (the first with capabilities after a NUL), flush-terminated,
+    packfile trailer following."""
+    body = b""
+    for index, command in enumerate(commands):
+        payload = command + b"\n"
+        if index == 0:
+            payload += b"\x00report-status-v2 side-band-64k agent=test/1"
+        body += pkt_line(payload)
+    if flush:
+        body += b"0000"
+    return body + b"PACKFILETRAILER"
+
+
 INFO_REFS = ("GET", "/octo/hello.git/info/refs")
 UPLOAD_PACK = ("POST", "/octo/hello.git/git-upload-pack")
 RECEIVE_PACK = ("POST", "/octo/hello.git/git-receive-pack")
@@ -461,6 +481,121 @@ class ClientTokenTest(unittest.TestCase):
         conn.close()
 
 
+class ProtectedRefsTest(unittest.TestCase):
+    """With GITHUB_PROTECTED_REFS set, the receive-pack command list is parsed
+    before the upstream is contacted: pushes touching a protected ref get a
+    local 403, non-protected branches pass through intact, and push bodies
+    that cannot be parsed are refused outright (fail closed)."""
+
+    OLD = b"1" * 40
+    NEW = b"2" * 40
+    ZERO = b"0" * 40  # create when old is all-zero, delete when new is
+
+    def setUp(self):
+        self.upstream, upstream_port = start_fake_upstream({
+            RECEIVE_PACK: (
+                200,
+                [("Content-Type", "application/x-git-receive-pack-result"), ("Content-Length", "4")],
+                [(b"stub", 0)],
+            ),
+        })
+        self.environ = {
+            "GITHUB_PAT": "upstream-secret-pat",
+            "UPSTREAM_URL": f"http://127.0.0.1:{upstream_port}",
+            "GITHUB_ALLOWED_REPOS": "octo/hello.git",
+            "GITHUB_PROTECTED_REFS": "main,refs/heads/release/*",
+        }
+        self.proxy, self.proxy_port = start_proxy(self.environ)
+
+    def tearDown(self):
+        self.proxy.shutdown()
+        self.proxy.server_close()
+        self.upstream.shutdown()
+        self.upstream.server_close()
+
+    def push(self, body: bytes, port: int | None = None):
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.proxy_port if port is None else port, timeout=30
+        )
+        try:
+            conn.request("POST", RECEIVE_PACK[1], body=body,
+                         headers={"content-type": "application/x-git-receive-pack-request"})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_push_updating_main_is_refused_before_the_upstream(self):
+        status, reply = self.push(push_body(self.OLD + b" " + self.NEW + b" refs/heads/main"))
+        self.assertEqual(status, 403)
+        self.assertIn("protected ref refs/heads/main", json.loads(reply)["error"])
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_creating_and_deleting_main_are_refused(self):
+        for body in (
+            push_body(self.ZERO + b" " + self.NEW + b" refs/heads/main"),  # create
+            push_body(self.OLD + b" " + self.ZERO + b" refs/heads/main"),  # delete
+        ):
+            status, _ = self.push(body)
+            self.assertEqual(status, 403)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_pattern_globs_apply_to_the_ref_namespace(self):
+        status, _ = self.push(push_body(self.OLD + b" " + self.NEW + b" refs/heads/release/1.0"))
+        self.assertEqual(status, 403)
+        status, _ = self.push(push_body(self.OLD + b" " + self.NEW + b" refs/heads/releases/1.0"))
+        self.assertEqual(status, 200)  # "release/*" does not match "releases/*"
+
+    def test_multi_ref_push_with_one_protected_ref_is_refused(self):
+        body = push_body(
+            self.OLD + b" " + self.NEW + b" refs/heads/feature-a",
+            self.OLD + b" " + self.NEW + b" refs/heads/main",
+        )
+        status, reply = self.push(body)
+        self.assertEqual(status, 403)
+        self.assertIn("refs/heads/main", json.loads(reply)["error"])
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_push_to_non_protected_branches_is_forwarded_intact(self):
+        body = push_body(self.OLD + b" " + self.NEW + b" refs/heads/feature-long-name")
+        status, _ = self.push(body)
+        self.assertEqual(status, 200)
+        sent = self.upstream.requests[0]
+        self.assertEqual(sent["body"], body)
+        self.assertEqual(sent["headers"].get("Content-Length"), str(len(body)))
+
+    def test_shallow_push_lines_do_not_hide_the_command_list(self):
+        # git sends shallow advertisements as pkt-lines before the commands
+        body = pkt_line(b"shallow " + self.OLD) \
+            + push_body(self.OLD + b" " + self.NEW + b" refs/heads/main")
+        status, _ = self.push(body)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_unparseable_push_bodies_are_refused(self):
+        for body in (
+            b"not pkt framing",                                     # no pkt framing at all
+            pkt_line(self.OLD + b" refs/heads/main"),               # two fields, and no flush
+            pkt_line(b"push-cert\x00" + b"CERT"),                   # signed push packet
+        ):
+            status, reply = self.push(body)
+            self.assertEqual(status, 403, body[:40])
+            self.assertIn("could not parse", json.loads(reply)["error"])
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_pushes_pass_when_protected_refs_are_unset(self):
+        env = dict(self.environ)
+        env.pop("GITHUB_PROTECTED_REFS")
+        extra, port = start_proxy(env)
+        try:
+            status, _ = self.push(push_body(self.OLD + b" " + self.NEW + b" refs/heads/main"), port=port)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(self.upstream.requests), 1)
+        finally:
+            extra.shutdown()
+            extra.server_close()
+
+
 class ConfigTest(unittest.TestCase):
     def test_requires_pat_and_repos(self):
         with self.assertRaises(proxy.ConfigError):
@@ -482,6 +617,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.upstream_timeout, 600)
         self.assertEqual(config.max_body_bytes, 1024 * 1024 * 1024)
         self.assertEqual(config.allowed_repos, frozenset({"octo/hello"}))
+        self.assertEqual(config.protected_refs, ())
         self.assertIsNone(config.client_token)
 
     def test_token_header_is_basic_with_username(self):
@@ -510,6 +646,27 @@ class ConfigTest(unittest.TestCase):
         ):
             with self.assertRaises(proxy.ConfigError):
                 proxy.load_config(env)
+
+    def test_protected_refs_default_to_unset_and_are_canonicalized(self):
+        config = proxy.load_config({"GITHUB_PAT": "p", "GITHUB_ALLOWED_REPOS": "o/r"})
+        self.assertEqual(config.protected_refs, ())
+        config = proxy.load_config({
+            "GITHUB_PAT": "p", "GITHUB_ALLOWED_REPOS": "o/r",
+            "GITHUB_PROTECTED_REFS": " main , heads/dev , refs/heads/release/* ",
+        })
+        self.assertEqual(
+            config.protected_refs,
+            ("refs/heads/main", "refs/heads/dev", "refs/heads/release/*"),
+        )
+
+    def test_parse_push_commands(self):
+        update = pkt_line(b"1" * 40 + b" " + b"2" * 40 + b" refs/heads/x\n\x00caps agent=t")
+        with_flush = update + b"0000"
+        self.assertEqual(proxy._parse_push_commands(with_flush), [(b"1" * 40, b"2" * 40, b"refs/heads/x")])
+        self.assertEqual(proxy._parse_push_commands(b"0000"), [])          # flush only, no commands
+        self.assertIsNone(proxy._parse_push_commands(update))              # missing flush pkt
+        self.assertIsNone(proxy._parse_push_commands(b"zzzz"))             # non-hex length
+        self.assertIsNone(proxy._parse_push_commands(pkt_line(b"")))       # empty pkt
 
     def test_parse_git_path_shape(self):
         self.assertEqual(proxy.parse_git_path("/o/r.git/info/refs"), ("o", "r", "info/refs"))
