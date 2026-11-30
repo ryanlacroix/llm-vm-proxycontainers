@@ -1,0 +1,5 @@
+# Nothing secret lives here, but keep .env out of the image and repo all the same.
+.env
+
+__pycache__/
+*.pyc

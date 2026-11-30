@@ -1,0 +1,34 @@
+# web-egressproxy: sits outside the agent VM, allowlists its web egress, and
+# carries the VM's dependency traffic (pip, npm, apt, curl) through the
+# standard HTTP proxy protocol — CONNECT for https, proxy-form for http.
+#
+#   cp .env.example .env       # then set WEB_ALLOWED_HOSTS
+#   docker compose up -d --build
+#   curl http://127.0.0.1:8082/health
+#
+# A third compose project, alongside ollamac-credsproxy (:8080) and
+# github-credsproxy (:8081), all on the same PASSTHROUGH_BIND. Inside the VM,
+# http_proxy/https_proxy point at this port and no_proxy names the gateway
+# address itself, so traffic to the two creds proxies keeps bypassing this
+# proxy; see README.md.
+
+services:
+  web-egressproxy:
+    build: .
+    image: web-egressproxy:latest
+    container_name: web-egressproxy
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # The port the proxy listens on inside the container (the host side is
+      # remapped by the ports entry below).
+      PROXY_PORT: "8080"
+    ports:
+      # Default: published on the host's loopback only. A NAT-ed VM reaches it
+      # through the host-side address (libvirt/virt-manager: 192.168.122.1,
+      # VirtualBox user-mode: 10.0.2.2) — set PASSTHROUGH_BIND to that address
+      # in .env. The proxy is then reachable by the VM(s) on that network only.
+      # Keep the same practice as the creds proxies: never bind anything you
+      # do not intend a VM to reach to that address.
+      - "${PASSTHROUGH_BIND:-127.0.0.1}:${PASSTHROUGH_PORT:-8082}:8080"
