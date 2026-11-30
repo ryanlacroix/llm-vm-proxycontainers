@@ -1,0 +1,76 @@
+<filter name='vm-egress-proxies' chain='root'>
+  <!-- uuid of the filter already defined on the host: keeps nwfilter-define
+       updating the existing filter instead of erroring on a new uuid -->
+  <uuid>57836e83-849d-4529-99d6-7402b9a93cd8</uuid>
+  <!--
+    NOTE on libvirt firewall backends: every rule below uses bridge-layer
+    protocol elements only (arp / ip / ipv6 - no tcp/udp elements).
+
+    libvirt's nftables firewall backend instantiates tcp/udp-level rules into
+    the ip-family tables *behind* the bridge-layer catch-all drops, which
+    inverts the intended priority order: every guest IPv4 packet dies at
+    "ether type ip ip saddr 0.0.0.0/0 drop" before the port-scoped accepts are
+    ever consulted (symptom: only ARP round-trips, all TCP times out).
+    Keeping all rules in one family restores first-match priority semantics on
+    both the nftables and the classic ebtables/iptables backends.
+
+    Trade-off: the ip element cannot match ports, so the allow is
+    "any IPv4 to/from 192.168.122.1" instead of "tcp :8080/:8081 only".
+    192.168.122.1 exists only on the host's virbr0 bridge, so exposure is
+    limited to host services bound to virbr0 (the two creds proxies).
+    Keep the host side tight:
+      - firewalld's libvirt zone allows ssh by default; remove it, e.g.
+        firewall-cmd zone libvirt, remove-service ssh, permanent
+      - only the proxy ports get PASSTHROUGH_BIND=192.168.122.1; never bind
+        other services to virbr0's address.
+
+    dnsmasq DNS (53) and unicast DHCP renewals (68 to 67 at the same address)
+    pass through the gateway accept below; the initial DHCP DISCOVER broadcast
+    with a zero source cannot match the gateway accept, so an explicit
+    zero-source broadcast accept covers it at the same layer as the drops.
+
+    If the host is switched to the classic backend instead
+    (firewall_backend = "iptables" in /etc/libvirt/network.conf, then restart
+    libvirtd and the VM), port-scoped tcp accepts plus the same catch-all ip
+    drops order correctly; the previous version of this filter is in git
+    history.
+  -->
+
+  <!-- ARP: link-local address resolution, both directions -->
+  <rule action='accept' direction='inout' priority='-600'>
+    <arp/>
+  </rule>
+
+  <!-- DHCP DISCOVER: source 0.0.0.0 broadcast. udp-level rules are enforced
+       in another nft family under the backend split, so pin the broadcast
+       case here, at the same layer as the catch-all drops. Unicast renewals
+       and everything else to .1 match the gateway accept below. -->
+  <rule action='accept' direction='out' priority='-450'>
+    <ip srcipaddr='0.0.0.0' srcipmask='255.255.255.255'
+        dstipaddr='255.255.255.255' dstipmask='255.255.255.255'/>
+  </rule>
+
+  <!-- ollamac-credsproxy :8080 and github-credsproxy :8081 live on the host's
+       gateway address; dnsmasq DHCP renewals and DNS (53) use it too -->
+  <rule action='accept' direction='out' priority='-400'>
+    <ip dstipaddr='192.168.122.1'/>
+  </rule>
+
+  <!-- replies/errors coming back from the gateway IP -->
+  <rule action='accept' direction='in' priority='-300'>
+    <ip srcipaddr='192.168.122.1'/>
+  </rule>
+
+  <!-- everything else IPv4: dropped, both directions -->
+  <rule action='drop' direction='out' priority='500'>
+    <ip srcipaddr='0.0.0.0' srcipmask='0.0.0.0'/>
+  </rule>
+  <rule action='drop' direction='in' priority='500'>
+    <ip srcipaddr='0.0.0.0' srcipmask='0.0.0.0'/>
+  </rule>
+
+  <!-- no IPv6 on the NAT net; drop it too -->
+  <rule action='drop' direction='inout' priority='510'>
+    <ipv6 srcipaddr='::' srcipmask='::'/>
+  </rule>
+</filter>
